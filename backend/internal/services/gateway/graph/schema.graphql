@@ -1,0 +1,243 @@
+"""
+OrchHub GraphQL API (single endpoint: POST /graphql, session cookie auth). Authoritative contract:
+the gateway embeds an identical copy (backend/internal/services/gateway/graph/schema.graphql, checked by a test)
+and the frontend codes against it. Resolvers call the owning services over gRPC; they never touch another
+service's data. Every field is scoped to the authenticated user.
+"""
+schema { query: Query  mutation: Mutation }
+scalar Time
+
+type Query {
+  me: User!
+  "All orchestrator templates (available and coming soon) for the workspace cards."
+  orchestratorTemplates: [OrchestratorTemplate!]!
+  "The user's orchestrator instances in any state. Empty for a new user (-> show the workspace cards)."
+  orchestrators: [Orchestrator!]!
+  orchestrator(id: ID!): Orchestrator
+  "Connected provider accounts and their status."
+  integrations: [Integration!]!
+  applicationSummary(orchestratorId: ID): ApplicationSummary!
+  applications(orchestratorId: ID, filter: ApplicationFilter, sort: ApplicationSort, page: Int = 1, pageSize: Int = 25): ApplicationPage!
+  application(id: ID!): ApplicationDetail
+  applicationEvents(applicationId: ID!, limit: Int = 50, offset: Int = 0): [ApplicationEvent!]!
+  tasks(applicationId: ID, orchestratorId: ID, status: String, limit: Int = 100): [Task!]!
+  reviewItems(orchestratorId: ID): [ReviewItem!]!
+}
+
+type Mutation {
+  "Idempotent get-or-create of the user's instance of a template. Never starts a sync."
+  activateOrchestrator(templateId: ID!): Orchestrator!
+  "Choose the Gmail account and how much history to import. Does not start anything."
+  configureHistoricalImport(orchestratorId: ID!, accountId: ID!, window: HistoryWindow!): Orchestrator!
+  "User confirmation: starts the first execution (backfill, or baseline for FROM_NOW) and background tracking."
+  startTracking(orchestratorId: ID!): Execution!
+  pauseOrchestrator(id: ID!): Orchestrator!
+  resumeOrchestrator(id: ID!): Orchestrator!
+  disableOrchestrator(id: ID!): Orchestrator!
+  updateSchedule(id: ID!, intervalMinutes: Int!): Orchestrator!
+  "Manual incremental synchronization."
+  triggerSync(orchestratorId: ID!): Execution!
+  disconnectIntegration(accountId: ID!, deleteData: Boolean = false): Boolean!
+  "Manual correction with optimistic concurrency (expectedVersion must equal the current version)."
+  updateApplication(id: ID!, expectedVersion: Int!, input: ApplicationUpdateInput!): ApplicationDetail!
+  deleteApplication(id: ID!): Boolean!
+  updateTask(id: ID!, input: TaskUpdateInput!): Boolean!
+  resolveReview(id: ID!, action: ReviewAction!, applicationId: ID): Boolean!
+  deleteMyData: Boolean!
+}
+
+enum HistoryWindow { LAST_24_HOURS LAST_7_DAYS LAST_30_DAYS FROM_NOW }
+enum ReviewAction { LINK CREATE DISMISS }
+enum ApplicationStatus { APPLIED ASSESSMENT SCREENING INTERVIEW FINAL_INTERVIEW OFFER REJECTED WITHDRAWN ACCEPTED }
+enum Availability { AVAILABLE COMING_SOON }
+enum OrchestratorStatus {
+  INITIALIZING AWAITING_INTEGRATION AWAITING_CONFIGURATION READY ACTIVE PAUSED NEEDS_REAUTH DISABLED
+}
+
+type User { id: ID! email: String! displayName: String pictureUrl: String }
+
+type OrchestratorTemplate {
+  id: ID!
+  name: String!
+  description: String!
+  availability: Availability!
+  icon: String!
+  requiredIntegrations: [String!]!
+  requiredPermissions: [String!]!
+}
+
+type Schedule { enabled: Boolean! intervalMinutes: Int! nextRunAt: Time lastRunAt: Time }
+
+type Orchestrator {
+  id: ID!
+  templateId: ID!
+  name: String!
+  status: OrchestratorStatus!
+  "True once tracking was started: existing users skip onboarding and go straight to the dashboard."
+  onboardingComplete: Boolean!
+  account: Integration
+  historyWindow: HistoryWindow
+  health: String!
+  lastError: String
+  lastSuccessAt: Time
+  schedule: Schedule!
+  latestExecution: Execution
+  recentExecutions(limit: Int = 10): [Execution!]!
+  createdAt: Time!
+}
+
+type Execution {
+  id: ID!
+  kind: String!
+  status: String!
+  discovered: Int!
+  processed: Int!
+  relevant: Int!
+  applicationsCreated: Int!
+  applicationsUpdated: Int!
+  duplicatesSkipped: Int!
+  failed: Int!
+  error: String
+  correlationId: String!
+  createdAt: Time!
+  startedAt: Time
+  finishedAt: Time
+}
+
+type Integration {
+  id: ID!
+  provider: String!
+  email: String!
+  status: String!
+  scopes: [String!]!
+  readOnly: Boolean!
+  needsReauth: Boolean!
+  lastSyncedAt: Time
+  createdAt: Time!
+}
+
+input ApplicationFilter {
+  search: String
+  company: String
+  role: String
+  recruiter: String
+  statuses: [ApplicationStatus!]
+  excludeStatuses: [ApplicationStatus!]
+  hideClosed: Boolean
+  appliedFrom: Time
+  appliedTo: Time
+  lastActivityFrom: Time
+  lastActivityTo: Time
+  nextActionFrom: Time
+  nextActionTo: Time
+  upcomingDeadlineDays: Int
+  accountIds: [ID!]
+  actionRequired: Boolean
+}
+input ApplicationSort { field: String! desc: Boolean }
+
+type ApplicationPage { rows: [ApplicationRow!]! total: Int! page: Int! pageSize: Int! totalPages: Int! }
+
+type ApplicationRow {
+  id: ID!
+  orchestratorId: ID!
+  company: String!
+  role: String
+  status: ApplicationStatus!
+  interviewRound: Int
+  interviewType: String
+  jobUrl: String
+  externalJobId: String
+  applicationDate: Time
+  lastActivityAt: Time
+  nextAction: String
+  nextActionAt: Time
+  recruiterName: String
+  recruiterEmail: String
+  sourceAccount: String
+  actionRequired: Boolean!
+  version: Int!
+}
+
+type ApplicationDetail {
+  summary: ApplicationRow!
+  notes: String
+  manualFields: [String!]!
+  events(limit: Int = 50): [ApplicationEvent!]!
+  tasks: [Task!]!
+  contacts: [Contact!]!
+}
+
+type ApplicationEvent {
+  id: ID!
+  eventType: String!
+  statusFrom: ApplicationStatus
+  statusTo: ApplicationStatus
+  interviewType: String
+  interviewRound: Int
+  occurredAt: Time!
+  summary: String!
+  scheduledFor: Time
+  deadline: Time
+  source: EventSource
+  confidence: Float!
+  actor: String!
+  statusApplied: Boolean!
+}
+type EventSource { sourceType: String! messageId: String threadId: String subject: String receivedAt: Time account: String }
+
+type Task {
+  id: ID!
+  applicationId: ID!
+  company: String!
+  role: String
+  kind: String!
+  title: String!
+  dueAt: Time
+  dueKind: String!
+  status: String!
+}
+type Contact { id: ID! name: String! email: String! role: String }
+
+type StatusCount { status: ApplicationStatus! count: Int! }
+type ApplicationSummary {
+  total: Int!
+  byStatus: [StatusCount!]!
+  actionRequired: Int!
+  upcomingAssessments: Int!
+  upcomingInterviews: Int!
+  openReviews: Int!
+  recentlyUpdated: Int!
+}
+
+type ReviewItem {
+  id: ID!
+  kind: String!
+  reason: String!
+  createdAt: Time!
+  source: EventSource
+  proposedCompany: String
+  proposedRole: String
+  proposedStatus: ApplicationStatus
+  candidates: [ApplicationRow!]!
+}
+
+input ApplicationUpdateInput {
+  company: String
+  role: String
+  status: ApplicationStatus
+  interviewRound: Int
+  interviewType: String
+  jobUrl: String
+  externalJobId: String
+  notes: String
+  nextAction: String
+  recruiterName: String
+  recruiterEmail: String
+  applicationDate: Time
+  nextActionAt: Time
+  clearNextActionAt: Boolean
+  clearApplicationDate: Boolean
+  releaseManual: [String!]
+}
+input TaskUpdateInput { title: String dueAt: Time clearDue: Boolean status: String }

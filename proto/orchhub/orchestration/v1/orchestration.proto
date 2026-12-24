@@ -1,0 +1,92 @@
+// OrchestrationService: orchestrator templates, per-user instances (onboarding state machine), executions
+// (sync runs) and schedules. Called by the gateway. Owns schema `orchestration`.
+syntax = "proto3";
+package orchhub.orchestration.v1;
+option go_package = "orchhub/internal/gen/orchestrationv1;orchestrationv1";
+import "google/protobuf/timestamp.proto";
+import "orchhub/common/v1/common.proto";
+
+service OrchestrationService {
+  rpc ListTemplates(ListTemplatesRequest) returns (ListTemplatesResponse);
+  rpc ListInstances(ListInstancesRequest) returns (ListInstancesResponse);
+  rpc GetInstance(GetInstanceRequest) returns (Instance);
+  // Idempotent get-or-create of the user's instance of a template (UNIQUE(user_id, template_id)). Never starts a sync.
+  rpc ActivateOrchestrator(ActivateOrchestratorRequest) returns (Instance);
+  // Stores which connected account to read and how much history to import. Does NOT start anything.
+  rpc ConfigureHistoricalImport(ConfigureHistoricalImportRequest) returns (Instance);
+  // The user's confirmation: starts the first execution (backfill or baseline) and, from then on, the schedule.
+  rpc StartTracking(StartTrackingRequest) returns (Execution);
+  rpc SetInstanceStatus(SetInstanceStatusRequest) returns (Instance);   // action: pause | resume | disable
+  rpc UpdateSchedule(UpdateScheduleRequest) returns (Instance);
+  rpc TriggerSync(TriggerSyncRequest) returns (Execution);              // manual incremental run
+  rpc ListExecutions(ListExecutionsRequest) returns (ListExecutionsResponse);
+}
+
+// Template catalog entry. availability: available | coming_soon (coming-soon templates cannot be activated).
+message Template {
+  string id = 1;                        // e.g. job-application, customer-tracking, medical-bills, financial-bills
+  string name = 2;
+  string description = 3;
+  string availability = 4;
+  string icon = 5;
+  repeated string required_integrations = 6;   // e.g. gmail
+  repeated string required_permissions = 7;    // e.g. https://www.googleapis.com/auth/gmail.readonly
+  int32 sort_order = 8;
+}
+
+message Schedule {
+  bool enabled = 1;
+  int32 interval_minutes = 2;
+  google.protobuf.Timestamp next_run_at = 3;
+  google.protobuf.Timestamp last_run_at = 4;
+}
+
+message Execution {
+  string id = 1;
+  string instance_id = 2;
+  string kind = 3;                      // backfill | baseline | incremental | manual
+  string status = 4;                    // queued | running | paused | completed | failed | cancelled
+  orchhub.common.v1.SyncCounters counters = 5;
+  string error = 6;
+  string correlation_id = 7;
+  google.protobuf.Timestamp created_at = 8;
+  google.protobuf.Timestamp started_at = 9;
+  google.protobuf.Timestamp finished_at = 10;
+}
+
+// Instance state machine (status):
+//   initializing -> awaiting_integration (no usable connected account) -> awaiting_configuration (account chosen,
+//   history window not chosen) -> ready (configured, waiting for the user's confirmation) -> active -> paused
+//   needs_reauth (Gmail authorization expired/revoked), disabled.
+message Instance {
+  string id = 1;
+  string template_id = 2;
+  string name = 3;
+  string status = 4;
+  string account_id = 5;
+  string account_email = 6;             // denormalised from integration events
+  string account_status = 7;
+  string history_window = 8;            // 24h (default) | 7d | 30d | now   (empty until configured)
+  string health = 9;                    // unknown | healthy | degraded | failing
+  string last_error = 10;
+  google.protobuf.Timestamp last_success_at = 11;
+  Schedule schedule = 12;
+  Execution latest_execution = 13;
+  bool onboarding_complete = 14;        // true once tracking was started; existing users skip onboarding
+  int32 batch_size = 15;
+  google.protobuf.Timestamp created_at = 16;
+}
+
+message ListTemplatesRequest {}
+message ListTemplatesResponse { repeated Template templates = 1; }
+message ListInstancesRequest { string user_id = 1; }
+message ListInstancesResponse { repeated Instance instances = 1; }
+message GetInstanceRequest { string user_id = 1; string instance_id = 2; }
+message ActivateOrchestratorRequest { string user_id = 1; string template_id = 2; }
+message ConfigureHistoricalImportRequest { string user_id = 1; string instance_id = 2; string account_id = 3; string history_window = 4; }
+message StartTrackingRequest { string user_id = 1; string instance_id = 2; }
+message SetInstanceStatusRequest { string user_id = 1; string instance_id = 2; string action = 3; }
+message UpdateScheduleRequest { string user_id = 1; string instance_id = 2; int32 interval_minutes = 3; }
+message TriggerSyncRequest { string user_id = 1; string instance_id = 2; }
+message ListExecutionsRequest { string user_id = 1; string instance_id = 2; int32 limit = 3; }
+message ListExecutionsResponse { repeated Execution executions = 1; }

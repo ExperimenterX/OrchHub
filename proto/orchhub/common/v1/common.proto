@@ -1,0 +1,58 @@
+// Shared value types used by more than one service contract. Keep this file small: anything that is
+// only used by one service belongs in that service's proto.
+syntax = "proto3";
+package orchhub.common.v1;
+option go_package = "orchhub/internal/gen/commonv1;commonv1";
+import "google/protobuf/timestamp.proto";
+
+// EmailMessage is a provider-neutral email. Only the Email Integration Service produces it and it is
+// transferred by gRPC (never through Kafka, so mailbox content does not land on a broker).
+message EmailMessage {
+  string message_id = 1;
+  string thread_id = 2;
+  google.protobuf.Timestamp internal_date = 3;
+  string from = 4;
+  string to = 5;
+  string subject = 6;
+  string snippet = 7;
+  string body = 8;            // plain text, truncated; never persisted by OrchHub
+  repeated string labels = 9;
+}
+
+// Extraction is the validated, structured result of classifying one email (AI Service output).
+// Optional scalars use proto3 `optional` so "not present in the email" is distinguishable from "".
+message Extraction {
+  bool is_job_related = 1;
+  string event_type = 2;
+  optional string application_status = 3;
+  optional string company_name = 4;
+  optional string role_title = 5;
+  google.protobuf.Timestamp application_date = 6;
+  google.protobuf.Timestamp event_date = 7;
+  google.protobuf.Timestamp deadline = 8;
+  optional string recruiter_name = 9;
+  optional string recruiter_email = 10;
+  optional string job_url = 11;
+  optional string external_ref = 12;
+  optional string location = 13;
+  optional string employment_type = 14;
+  optional string next_action = 15;
+  bool action_required = 16;
+  bool user_applied = 17;
+  double confidence = 18;
+  string source_message_id = 19;
+  string model = 20;
+}
+
+message SyncCounters {
+  int32 discovered = 1;
+  int32 enqueued = 2;
+  int32 processed = 3;
+  int32 relevant = 4;
+  int32 apps_created = 5;
+  int32 apps_updated = 6;
+  int32 duplicates = 7;
+  int32 failed = 8;
+  int32 llm_failures = 9;
+  int32 provider_errors = 10;
+}

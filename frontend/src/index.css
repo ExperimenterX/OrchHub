@@ -1,0 +1,101 @@
+@import "tailwindcss";
+
+/* OrchHub design tokens (adapted from the JobCraft visual identity). Light theme only. */
+:root {
+  --brand: #16b396;
+  --brand-hover: #12a085;
+  --brand-dark: #0b7462;
+  --brand-ink: #04281f;
+  --brand-soft: #e3f6f1;
+
+  --ink: #172033;
+  --ink-soft: #475467;
+  --muted: #6a7485;
+  --line: #e1e6ef;
+  --surface: #ffffff;
+  --canvas: #f4f9f8;
+
+  --good: #17663a;
+  --good-soft: #e8f6ee;
+  --warning: #93500b;
+  --warning-soft: #fdf3e3;
+  --critical: #a12622;
+  --critical-soft: #fdeceb;
+
+  --shadow-header: 0 4px 18px rgb(3 31 25 / 28%);
+  --shadow-menu: 0 12px 32px rgb(15 23 42 / 22%);
+  --shadow-dialog: 0 12px 40px rgb(16 24 40 / 28%);
+  --shadow-toast: 0 8px 24px rgb(23 32 51 / 16%);
+
+  --header-gradient: linear-gradient(100deg, #031f19 0%, #0a5a4a 34%, #12a085 68%, #6fe0c8 100%);
+  --canvas-gradient: linear-gradient(180deg, #cfeee5 0, #f4f9f8 460px) no-repeat, #f4f9f8;
+  --onboarding-gradient: linear-gradient(150deg, #021f19 0%, #0a5a4a 38%, #16b396 72%, #8df0d6 100%);
+
+  font-family: Inter, "Segoe UI", Arial, sans-serif;
+}
+
+@theme {
+  --font-sans: Inter, "Segoe UI", Arial, sans-serif;
+  --color-background: var(--canvas);
+  --color-foreground: var(--ink);
+  --color-muted: #edf5f3;
+  --color-muted-foreground: var(--muted);
+  --color-border: var(--line);
+  --color-primary: var(--brand);
+  --color-primary-hover: var(--brand-hover);
+  --color-primary-dark: var(--brand-dark);
+  --color-primary-foreground: var(--brand-ink);
+  --color-brand-soft: var(--brand-soft);
+  --color-ink-soft: var(--ink-soft);
+  --color-destructive: var(--critical);
+  --color-good: var(--good);
+  --color-good-soft: var(--good-soft);
+  --color-warning: var(--warning);
+  --color-warning-soft: var(--warning-soft);
+  --color-critical: var(--critical);
+  --color-critical-soft: var(--critical-soft);
+  /* type scale: 13px body, 12px secondary, 15px section, 20px title, 26px onboarding */
+  --text-xs: 12px; --text-xs--line-height: 1.4;
+  --text-sm: 13px; --text-sm--line-height: 1.45;
+  --text-base: 15px; --text-base--line-height: 1.4;
+  --text-lg: 16px; --text-lg--line-height: 1.4;
+  --text-xl: 20px; --text-xl--line-height: 1.25;
+  --text-2xl: 26px; --text-2xl--line-height: 1.2;
+  --shadow-header: var(--shadow-header);
+  --shadow-menu: var(--shadow-menu);
+  --shadow-dialog: var(--shadow-dialog);
+  --shadow-toast: var(--shadow-toast);
+}
+
+body {
+  background: var(--canvas-gradient);
+  min-height: 100vh;
+  color: var(--ink);
+  font-size: 13px;
+  font-family: Inter, "Segoe UI", Arial, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+/* gradient only behind the established brand areas */
+.bg-header { background: var(--header-gradient); }
+.bg-onboarding { background: var(--onboarding-gradient); }
+body.on-brand { background: var(--onboarding-gradient) fixed; }
+
+/* Visible focus for keyboard users everywhere; the teal ring is the same one used by inputs. */
+:where(a, button, input, select, textarea, summary, [tabindex]):focus-visible {
+  outline: 2px solid var(--brand-dark);
+  outline-offset: 2px;
+}
+.on-dark :where(a, button):focus-visible { outline-color: #fff; }
+
+.section-label { font-size: 12px; font-weight: 700; letter-spacing: 0.1em; text-transform: uppercase; color: var(--muted); }
+
+/* Tabs: #edf5f3 track, white active tab */
+.tabs { display: inline-flex; gap: 2px; padding: 3px; border-radius: 9px; background: #edf5f3; }
+.tab { padding: 5px 12px; border-radius: 7px; font-weight: 600; color: var(--ink-soft); }
+.tab[aria-selected="true"], .tab[aria-current="page"] { background: #fff; color: var(--ink); box-shadow: 0 1px 2px rgb(16 24 40 / 12%); }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; scroll-behavior: auto !important; }
+}
+
+input[type='checkbox'], input[type='radio'] { accent-color: #12a085; }

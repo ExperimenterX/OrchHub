@@ -1,0 +1,165 @@
+// Asynchronous event contracts (Kafka), version 1. Every record value is an `Envelope`; the Kafka key is the
+// user_id so one user's events stay ordered within a partition.
+//
+// Versioning: this package is `orchhub.events.v1` and topics carry the `.v1` suffix. Additive changes (new
+// fields / new payload types) stay in v1; a breaking change creates `orchhub.events.v2` and `*.v2` topics
+// that are produced alongside v1 until all consumers moved. Envelope.schema_version mirrors the package.
+//
+// Topics (one per producing service; see docs/events.md):
+//   orchhub.gateway.v1  orchhub.orchestration.v1  orchhub.integrations.v1  orchhub.ai.v1  orchhub.applications.v1
+//   orchhub.dlq.v1      poison messages, any consumer
+//
+// Delivery is at-least-once: producers publish through a transactional outbox and consumers de-duplicate on
+// Envelope.event_id (inbox table).
+//
+// SINGLE WRITE PATH: application records are created/changed ONLY by Application Service gRPC operations
+// (called by the AI agent's MCP tools, and by the gateway for user corrections). No event carries an
+// extraction for another service to persist.
+syntax = "proto3";
+package orchhub.events.v1;
+option go_package = "orchhub/internal/gen/eventsv1;eventsv1";
+import "google/protobuf/timestamp.proto";
+import "orchhub/common/v1/common.proto";
+
+message Envelope {
+  string event_id = 1;                       // uuid, idempotency key for consumers
+  string type = 2;                           // payload name, e.g. "EmailDiscovered"
+  string producer = 3;                       // service name
+  string user_id = 4;                        // tenant / ordering key (user context)
+  string correlation_id = 5;                 // propagated from the originating request or execution
+  google.protobuf.Timestamp occurred_at = 6;
+  int32 schema_version = 7;                  // 1
+  string orchestrator_instance_id = 8;       // orchestrator context (empty when not applicable)
+  string execution_id = 9;                   // sync execution context (empty when not applicable)
+  oneof payload {
+    // gateway
+    UserDataDeletionRequested user_data_deletion_requested = 10;
+    // orchestration
+    SyncRequested sync_requested = 20;
+    SyncControlRequested sync_control_requested = 21;
+    SyncStateChanged sync_state_changed = 22;
+    InstanceChanged instance_changed = 23;
+    // integrations (email)
+    EmailDiscovered email_discovered = 30;
+    SyncListingProgress sync_listing_progress = 31;
+    SyncFailed sync_failed = 32;
+    AccountStatusChanged account_status_changed = 33;
+    AccountDisconnected account_disconnected = 34;
+    // ai: processing lifecycle
+    EmailProcessingStarted email_processing_started = 40;
+    EmailProcessingCompleted email_processing_completed = 41;
+    EmailProcessingFailed email_processing_failed = 42;
+    // applications
+    ApplicationChanged application_changed = 50;
+    ApplicationTaskChanged application_task_changed = 51;
+    ReviewQueueChanged review_queue_changed = 52;
+  }
+}
+
+// ---- gateway ----
+message UserDataDeletionRequested {}
+
+// ---- orchestration ----
+message SyncRequested {
+  string execution_id = 1;
+  string instance_id = 2;
+  string account_id = 3;
+  string account_email = 4;
+  string kind = 5;                 // backfill | baseline | incremental | manual
+  google.protobuf.Timestamp since = 6;   // backfill lower bound
+  int32 batch_size = 7;
+  // backfill: list job mail since `since`. baseline ("start tracking from now"): record the provider cursor, list nothing.
+  // incremental/manual: continue from the integration service's stored checkpoint (it owns the cursor).
+}
+message SyncControlRequested {
+  string execution_id = 1;
+  string instance_id = 2;
+  string action = 3;               // pause | cancel
+}
+message SyncStateChanged {         // execution lifecycle + realtime progress
+  string execution_id = 1;
+  string instance_id = 2;
+  string status = 3;               // queued | running | paused | completed | failed | cancelled
+  orchhub.common.v1.SyncCounters counters = 4;
+  string kind = 5;
+}
+message InstanceChanged { string instance_id = 1; string status = 2; }
+
+// ---- integrations (email) ----
+message EmailDiscovered {          // one per new message reference; content is fetched by gRPC, never carried here
+  string execution_id = 1;
+  string account_id = 2;
+  string account_email = 3;
+  string message_id = 4;
+  string thread_id = 5;
+  bool prefilter = 6;              // apply the cheap local job-relatedness filter before the LLM
+  string instance_id = 7;
+}
+message SyncListingProgress {
+  string execution_id = 1;
+  string instance_id = 2;
+  int32 discovered = 3;
+  int32 duplicates = 4;
+  int32 enqueued = 5;
+  bool listing_done = 6;
+  string new_history_id = 7;       // pending provider cursor; committed when the execution completes
+  int32 provider_errors = 8;
+}
+message SyncFailed {
+  string execution_id = 1;
+  string instance_id = 2;
+  string reason = 3;
+  bool reauth_required = 4;
+}
+message AccountStatusChanged {
+  string account_id = 1;
+  string account_email = 2;
+  string status = 3;               // active | expired | revoked | disconnected
+}
+message AccountDisconnected {
+  string account_id = 1;
+  bool delete_data = 2;
+}
+
+// ---- ai: processing lifecycle (one run per EmailDiscovered) ----
+message EmailProcessingStarted {
+  string run_id = 1;
+  string execution_id = 2;
+  string instance_id = 3;
+  string account_id = 4;
+  string message_id = 5;
+}
+message EmailProcessingCompleted {
+  string run_id = 1;
+  string execution_id = 2;
+  string instance_id = 3;
+  string account_id = 4;
+  string message_id = 5;
+  // irrelevant | no_change | created | updated | review   (counts as settled for the execution)
+  string outcome = 6;
+  string application_id = 7;       // set when the agent created/updated an application
+  string review_item_id = 8;
+  int32 tool_calls = 9;
+  string model = 10;
+}
+message EmailProcessingFailed {
+  string run_id = 1;
+  string execution_id = 2;
+  string instance_id = 3;
+  string account_id = 4;
+  string message_id = 5;
+  string reason = 6;
+  string kind = 7;                 // llm | provider | gate | policy | application
+  bool permanent = 8;
+}
+
+// ---- applications (emitted by the Application Service after every committed change) ----
+message ApplicationChanged {
+  string application_id = 1;
+  string change = 2;               // created | updated | status_changed | event_recorded | deleted
+  string company = 3;
+  string status = 4;
+  int64 version = 5;
+}
+message ApplicationTaskChanged { string application_id = 1; string task_id = 2; string change = 3; }
+message ReviewQueueChanged { string review_item_id = 1; string change = 2; } // created | resolved

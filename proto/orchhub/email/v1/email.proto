@@ -1,0 +1,54 @@
+// EmailIntegrationService: provider accounts (OAuth), encrypted tokens, mailbox access (Gmail, exposed to
+// internal tools through an MCP server). Called by the gateway (account flows), the AI Service (message
+// content) and the Orchestration Service (account validation). Owns schema `email`.
+syntax = "proto3";
+package orchhub.email.v1;
+option go_package = "orchhub/internal/gen/emailv1;emailv1";
+import "google/protobuf/timestamp.proto";
+import "orchhub/common/v1/common.proto";
+
+service EmailIntegrationService {
+  rpc GetProviderConfig(GetProviderConfigRequest) returns (ProviderConfig);
+  rpc ListAccounts(ListAccountsRequest) returns (ListAccountsResponse);
+  rpc GetAccount(GetAccountRequest) returns (Account);
+  // Gmail READ authorization only (gmail.readonly). Google sign-in/identity is handled by the gateway (OIDC) and never
+  // grants mailbox access.
+  rpc GetAuthorizationURL(GetAuthorizationURLRequest) returns (GetAuthorizationURLResponse);
+  // OAuth callback is two steps so the gateway can create/resolve the user between them.
+  rpc ExchangeAuthorizationCode(ExchangeAuthorizationCodeRequest) returns (ExchangeAuthorizationCodeResponse);
+  rpc SaveAccount(SaveAccountRequest) returns (Account);
+  rpc ConnectDevAccount(ConnectDevAccountRequest) returns (Account);   // fake provider only
+  rpc DisconnectAccount(DisconnectAccountRequest) returns (DisconnectAccountResponse);
+  rpc GetMessage(GetMessageRequest) returns (GetMessageResponse);
+}
+
+message Account {
+  string id = 1;
+  string provider = 2;
+  string email = 3;
+  string status = 4;               // active | expired | revoked | disconnected
+  repeated string scopes = 5;
+  google.protobuf.Timestamp created_at = 6;
+  google.protobuf.Timestamp last_synced_at = 7;   // from sync_checkpoints (integration status)
+  bool needs_reauth = 8;
+  bool read_only = 9;                              // true while only gmail.readonly is granted (always, at this stage)
+}
+message GetProviderConfigRequest {}
+message ProviderConfig { string provider = 1; bool oauth_configured = 2; bool dev_accounts_enabled = 3; }
+message ListAccountsRequest { string user_id = 1; }
+message ListAccountsResponse { repeated Account accounts = 1; }
+message GetAccountRequest { string user_id = 1; string account_id = 2; }
+message GetAuthorizationURLRequest { string state = 1; }
+message GetAuthorizationURLResponse { string url = 1; }
+message ExchangeAuthorizationCodeRequest { string code = 1; }
+message ExchangeAuthorizationCodeResponse {
+  string grant_id = 1;             // short-lived server-side handle to the exchanged tokens
+  string email = 2;                // verified provider identity
+  bool required_scopes_granted = 3;
+}
+message SaveAccountRequest { string user_id = 1; string grant_id = 2; }
+message ConnectDevAccountRequest { string user_id = 1; string email = 2; }
+message DisconnectAccountRequest { string user_id = 1; string account_id = 2; bool delete_data = 3; }
+message DisconnectAccountResponse {}
+message GetMessageRequest { string user_id = 1; string account_id = 2; string message_id = 3; }
+message GetMessageResponse { orchhub.common.v1.EmailMessage message = 1; }

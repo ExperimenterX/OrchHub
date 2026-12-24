@@ -1,0 +1,204 @@
+# OrchHub stack: Kafka (KRaft), one-shot Kafka init, five Go services, the UI, and (local mode only) Postgres.
+# Host ports are deliberately uncommon and bound to 127.0.0.1 so nothing is exposed to the network:
+#   UI http://localhost:15173 | gateway http://localhost:18080 | Postgres localhost:15544 | Kafka localhost:19092
+#   (service-to-service traffic stays on the compose network; gRPC/health ports are not published)
+#
+# Database modes (DATABASE_MODE in .env):
+#   supabase  every service connects with its OWN role to the hosted database (<SERVICE>_DATABASE_URL). No local Postgres
+#             is started:   docker compose up --build -d          (provision first: scripts/supabase.sh provision)
+#   local     the bundled Postgres + one-shot db-init (profile "local-db"):
+#             DATABASE_MODE=local docker compose --profile local-db up --build -d
+#   (make up / make up-local / make up-supabase wrap these.) The administrative Supabase URL is never passed to a service.
+name: orchhub-jobs
+
+x-service: &service
+  restart: unless-stopped
+  depends_on:
+    db-init: { condition: service_completed_successfully, required: false } # only exists with --profile local-db
+    kafka-init: { condition: service_completed_successfully }
+
+services:
+  # ---------------- infrastructure ----------------
+  db: # local mode only (profile local-db); never started in DATABASE_MODE=supabase
+    profiles: ["local-db"]
+    image: postgres:16-alpine
+    environment: { POSTGRES_USER: orchhub, POSTGRES_PASSWORD: orchhub, POSTGRES_DB: orchhub }
+    ports: ["127.0.0.1:15544:5432"]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck: { test: ["CMD-SHELL", "pg_isready -U orchhub -d orchhub"], interval: 5s, retries: 12 }
+
+  db-init: # local mode only: creates the per-service schemas + restricted roles (db/bootstrap.sql)
+    profiles: ["local-db"]
+    image: postgres:16-alpine
+    depends_on: { db: { condition: service_healthy } }
+    volumes: ["./db/bootstrap.sql:/bootstrap.sql:ro"]
+    environment:
+      PGPASSWORD: orchhub
+    command: >
+      psql -h db -U orchhub -d orchhub -v ON_ERROR_STOP=1
+      -v gateway_pw=${GATEWAY_DB_PASSWORD:-gateway_dev_pw}
+      -v orchestration_pw=${ORCHESTRATION_DB_PASSWORD:-orchestration_dev_pw}
+      -v email_pw=${EMAIL_DB_PASSWORD:-email_dev_pw}
+      -v ai_pw=${AI_DB_PASSWORD:-ai_dev_pw}
+      -v application_pw=${APPLICATION_DB_PASSWORD:-application_dev_pw}
+      -f /bootstrap.sql
+    restart: "no"
+
+  kafka:
+    image: apache/kafka:3.9.0
+    ports: ["127.0.0.1:19092:19092"] # host access for local tools only; the services use kafka:9092 on the compose network
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: INTERNAL://:9092,EXTERNAL://:19092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9092,EXTERNAL://localhost:19092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      # The image's default log.dirs is /tmp/kraft-combined-logs, i.e. NOT the volume below. Pin it to the persistent volume.
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      # Broker-wide defaults; kafka-init converges the per-topic values (7 days events / 30 days DLQ, see scripts/kafka-topics.sh).
+      KAFKA_LOG_RETENTION_HOURS: ${KAFKA_LOG_RETENTION_HOURS:-168}
+      KAFKA_LOG_RETENTION_BYTES: ${KAFKA_RETENTION_BYTES:--1}
+    volumes: [kafkadata:/var/lib/kafka/data]
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1"]
+      interval: 8s
+      retries: 15
+      start_period: 15s
+
+  kafka-init: # idempotent topic + retention provisioning (auto-create is off). Re-run any time: docker compose run --rm kafka-init
+    image: apache/kafka:3.9.0
+    depends_on: { kafka: { condition: service_healthy } }
+    entrypoint: ["/bin/sh", "/scripts/kafka-topics.sh"]
+    volumes: ["./scripts/kafka-topics.sh:/scripts/kafka-topics.sh:ro"]
+    environment:
+      KAFKA_BOOTSTRAP: kafka:9092
+      KAFKA_RETENTION_DAYS: ${KAFKA_RETENTION_DAYS:-7}
+      KAFKA_DLQ_RETENTION_DAYS: ${KAFKA_DLQ_RETENTION_DAYS:-30}
+      KAFKA_RETENTION_BYTES: ${KAFKA_RETENTION_BYTES:--1}
+    restart: "no"
+
+  # ---------------- services (each: own image, config, health check, lifecycle) ----------------
+  gateway:
+    <<: *service
+    build: { context: ./backend, dockerfile: cmd/gateway/Dockerfile }
+    environment:
+      HTTP_ADDR: ":8080"
+      DATABASE_URL: postgres://svc_gateway:${GATEWAY_DB_PASSWORD:-gateway_dev_pw}@db:5432/orchhub?sslmode=disable
+      DATABASE_MODE: ${DATABASE_MODE:-local}
+      GATEWAY_DATABASE_URL: ${GATEWAY_DATABASE_URL:-}
+      DB_MAX_CONNS: ${DB_MAX_CONNS:-6}
+      DB_CONNECT_TIMEOUT_SECONDS: ${DB_CONNECT_TIMEOUT_SECONDS:-10}
+      DB_SCHEMA: identity
+      KAFKA_BROKERS: kafka:9092
+      ORCHESTRATION_ADDR: orchestration:9000
+      EMAIL_ADDR: email:9000
+      APPLICATION_ADDR: application:9000
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-REPLACE_ME_GOOGLE_CLIENT_ID}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-REPLACE_ME_GOOGLE_CLIENT_SECRET}
+      SESSION_TTL_HOURS: ${SESSION_TTL_HOURS:-168}
+      SESSION_IDLE_HOURS: ${SESSION_IDLE_HOURS:-72}
+      ENV: ${ENV:-}
+      GOOGLE_JWKS_URL: ${GOOGLE_JWKS_URL:-}
+      DEV_AUTH: ${DEV_AUTH:-true}
+      PUBLIC_URL: http://localhost:15173
+      FRONTEND_ORIGIN: http://localhost:15173
+    ports: ["127.0.0.1:18080:8080"]
+
+  orchestration:
+    <<: *service
+    build: { context: ./backend, dockerfile: cmd/orchestration/Dockerfile }
+    environment:
+      DATABASE_URL: postgres://svc_orchestration:${ORCHESTRATION_DB_PASSWORD:-orchestration_dev_pw}@db:5432/orchhub?sslmode=disable
+      DATABASE_MODE: ${DATABASE_MODE:-local}
+      ORCHESTRATION_DATABASE_URL: ${ORCHESTRATION_DATABASE_URL:-}
+      DB_MAX_CONNS: ${DB_MAX_CONNS:-6}
+      DB_CONNECT_TIMEOUT_SECONDS: ${DB_CONNECT_TIMEOUT_SECONDS:-10}
+      DB_SCHEMA: orchestration
+      EXECUTION_STALL_MINUTES: ${EXECUTION_STALL_MINUTES:-30}
+      KAFKA_BROKERS: kafka:9092
+      EMAIL_ADDR: email:9000
+      AI_ADDR: ai:9000
+      SCHEDULER_INTERVAL_SECONDS: ${SCHEDULER_INTERVAL_SECONDS:-60}
+
+  email:
+    <<: *service
+    build: { context: ./backend, dockerfile: cmd/email/Dockerfile }
+    environment:
+      DATABASE_URL: postgres://svc_email:${EMAIL_DB_PASSWORD:-email_dev_pw}@db:5432/orchhub?sslmode=disable
+      DATABASE_MODE: ${DATABASE_MODE:-local}
+      EMAIL_DATABASE_URL: ${EMAIL_DATABASE_URL:-}
+      DB_MAX_CONNS: ${DB_MAX_CONNS:-6}
+      DB_CONNECT_TIMEOUT_SECONDS: ${DB_CONNECT_TIMEOUT_SECONDS:-10}
+      DB_SCHEMA: integrations
+      KAFKA_BROKERS: kafka:9092
+      GMAIL_PROVIDER: ${GMAIL_PROVIDER:-fake}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-REPLACE_ME_GOOGLE_CLIENT_ID}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-REPLACE_ME_GOOGLE_CLIENT_SECRET}
+      TOKEN_ENC_KEY: ${TOKEN_ENC_KEY:-}
+      TOKEN_ENC_KEY_VERSION: ${TOKEN_ENC_KEY_VERSION:-}
+      TOKEN_ENC_KEY_PREVIOUS: ${TOKEN_ENC_KEY_PREVIOUS:-}
+      TOKEN_ENC_KEY_PREVIOUS_VERSION: ${TOKEN_ENC_KEY_PREVIOUS_VERSION:-}
+      GOOGLE_JWKS_URL: ${GOOGLE_JWKS_URL:-}
+      ENV: ${ENV:-}
+      PUBLIC_URL: http://localhost:15173
+      DEV_MODE: ${DEV_AUTH:-true}
+
+  ai:
+    <<: *service
+    build: { context: ./backend, dockerfile: cmd/ai/Dockerfile }
+    environment:
+      DATABASE_URL: postgres://svc_ai:${AI_DB_PASSWORD:-ai_dev_pw}@db:5432/orchhub?sslmode=disable
+      DATABASE_MODE: ${DATABASE_MODE:-local}
+      AI_DATABASE_URL: ${AI_DATABASE_URL:-}
+      DB_MAX_CONNS: ${DB_MAX_CONNS:-6}
+      DB_CONNECT_TIMEOUT_SECONDS: ${DB_CONNECT_TIMEOUT_SECONDS:-10}
+      DB_SCHEMA: ai
+      KAFKA_BROKERS: kafka:9092
+      EMAIL_ADDR: email:9000
+      APPLICATION_ADDR: application:9000
+      AI_MODEL_MODE: ${AI_MODEL_MODE:-scripted}
+      LLM_PROVIDER: ${LLM_PROVIDER:-fake}
+      LLM_MODEL: ${LLM_MODEL:-}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_BASE_URL: ${LLM_BASE_URL:-}
+      LLM_ALLOW_EMAIL_CONTENT: ${LLM_ALLOW_EMAIL_CONTENT:-false}
+      LLM_REASONING_EFFORT: ${LLM_REASONING_EFFORT:-}
+      LLM_CALL_TIMEOUT_SECONDS: ${LLM_CALL_TIMEOUT_SECONDS:-}
+      LLM_MAX_OUTPUT_TOKENS: ${LLM_MAX_OUTPUT_TOKENS:-}
+      AGENT_MAX_STEPS: ${AGENT_MAX_STEPS:-}
+      AGENT_MAX_TOOL_CALLS: ${AGENT_MAX_TOOL_CALLS:-}
+      AGENT_MAX_CREATES: ${AGENT_MAX_CREATES:-}
+      AGENT_MAX_MUTATIONS_PER_APP: ${AGENT_MAX_MUTATIONS_PER_APP:-}
+      AGENT_RUN_TOKEN_BUDGET: ${AGENT_RUN_TOKEN_BUDGET:-}
+      AGENT_MAX_EMAIL_CHARS: ${AGENT_MAX_EMAIL_CHARS:-}
+      AGENT_MAX_SUBJECT_CHARS: ${AGENT_MAX_SUBJECT_CHARS:-}
+      AGENT_MAX_FROM_CHARS: ${AGENT_MAX_FROM_CHARS:-}
+
+  application:
+    <<: *service
+    build: { context: ./backend, dockerfile: cmd/application/Dockerfile }
+    environment:
+      DATABASE_URL: postgres://svc_application:${APPLICATION_DB_PASSWORD:-application_dev_pw}@db:5432/orchhub?sslmode=disable
+      DATABASE_MODE: ${DATABASE_MODE:-local}
+      APPLICATION_DATABASE_URL: ${APPLICATION_DATABASE_URL:-}
+      DB_MAX_CONNS: ${DB_MAX_CONNS:-6}
+      DB_CONNECT_TIMEOUT_SECONDS: ${DB_CONNECT_TIMEOUT_SECONDS:-10}
+      DB_SCHEMA: applications
+      KAFKA_BROKERS: kafka:9092
+
+  frontend:
+    build: ./frontend
+    depends_on: { gateway: { condition: service_healthy } }
+    ports: ["127.0.0.1:15173:80"]
+
+volumes:
+  pgdata:
+  kafkadata:

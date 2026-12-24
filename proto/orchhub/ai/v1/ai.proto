@@ -1,0 +1,24 @@
+// AIService: the structured email-processing agent (provider-neutral; LangChain Go; provider by configuration).
+// Owns schema `ai` (processing_runs, extraction_results). The production path is event driven:
+// EmailDiscovered -> agent run -> MCP tools -> Application Service gRPC (the single write path) ->
+// EmailProcessingCompleted|Failed. This synchronous API exists for readiness checks and extraction previews
+// (no application is created or changed by Extract). Conversational AI / RAG will extend this service later.
+syntax = "proto3";
+package orchhub.ai.v1;
+option go_package = "orchhub/internal/gen/aiv1;aiv1";
+import "orchhub/common/v1/common.proto";
+
+service AIService {
+  rpc GetStatus(GetStatusRequest) returns (GetStatusResponse);
+  rpc Extract(ExtractRequest) returns (ExtractResponse);
+}
+
+message GetStatusRequest {}
+message GetStatusResponse {
+  bool ready = 1;                  // false while the content policy gate or provider config blocks processing
+  string provider = 2;
+  string model = 3;
+  string reason = 4;
+}
+message ExtractRequest { string user_id = 1; orchhub.common.v1.EmailMessage message = 2; }
+message ExtractResponse { orchhub.common.v1.Extraction extraction = 1; }

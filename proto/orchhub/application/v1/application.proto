@@ -1,0 +1,298 @@
+// ApplicationService: the single authoritative write path and system of record for job applications,
+// their event history, contacts, tasks and the manual-review queue. Owns schema `applications`.
+//
+// Callers: the gateway (UI reads and user corrections) and the AI Service (MCP tools -> the "agent" RPCs).
+// Every RPC is scoped by user_id; the service never returns or touches another user's rows
+// (a foreign or unknown id is NOT_FOUND). user_id is injected by the calling service from authenticated context,
+// never taken from model output.
+//
+// Statuses (strings, upper case): APPLIED ASSESSMENT SCREENING INTERVIEW FINAL_INTERVIEW OFFER REJECTED WITHDRAWN ACCEPTED.
+// No stage ordering is enforced (stages may be skipped); inactivity never implies REJECTED.
+// interview_round (int, 0 = unknown) and interview_type (e.g. phone, technical, behavioural, onsite, panel, hr) are
+// separate from status.
+syntax = "proto3";
+package orchhub.application.v1;
+option go_package = "orchhub/internal/gen/applicationv1;applicationv1";
+import "google/protobuf/timestamp.proto";
+
+service ApplicationService {
+  // ---- UI / read model ----
+  rpc ListApplications(ListApplicationsRequest) returns (ListApplicationsResponse);
+  rpc GetApplication(GetApplicationRequest) returns (ApplicationDetail);
+  rpc UpdateApplication(UpdateApplicationRequest) returns (ApplicationDetail);   // manual corrections (optimistic concurrency)
+  rpc DeleteApplication(DeleteApplicationRequest) returns (DeleteApplicationResponse);
+  rpc ListEvents(ListEventsRequest) returns (ListEventsResponse);
+  rpc ListTasks(ListTasksRequest) returns (ListTasksResponse);
+  rpc UpdateTask(UpdateTaskRequest) returns (UpdateTaskResponse);
+  rpc GetSummary(GetSummaryRequest) returns (Summary);
+  rpc ListReviewItems(ListReviewItemsRequest) returns (ListReviewItemsResponse);
+  rpc ResolveReview(ResolveReviewRequest) returns (ResolveReviewResponse);
+  rpc DeleteUserData(DeleteUserDataRequest) returns (DeleteUserDataResponse);
+
+  // ---- agent operations (back the MCP tools; every mutation is idempotent on (user_id, idempotency_key)) ----
+  rpc FindApplications(FindApplicationsRequest) returns (FindApplicationsResponse);
+  rpc CreateApplication(CreateApplicationRequest) returns (MutationResult);
+  rpc UpdateApplicationStatus(UpdateApplicationStatusRequest) returns (MutationResult);
+  rpc RecordApplicationEvent(RecordApplicationEventRequest) returns (MutationResult);
+  rpc CreateApplicationTask(CreateApplicationTaskRequest) returns (MutationResult);
+  rpc RequestManualReview(RequestManualReviewRequest) returns (MutationResult);
+}
+
+// Where a fact came from. Only references are stored (never the email body).
+message Evidence {
+  string source_type = 1;              // email | user | system
+  string account_id = 2;
+  string message_id = 3;
+  string thread_id = 4;
+  string subject = 5;                  // truncated by the service
+  google.protobuf.Timestamp received_at = 6;
+  string excerpt = 7;                  // optional short quote, max 200 chars (truncated by the service)
+}
+
+message Filter {
+  string search = 1;
+  string company = 2;
+  string role = 3;
+  string recruiter = 4;
+  repeated string statuses = 5;
+  repeated string exclude_statuses = 6;
+  bool hide_closed = 7;                // hides REJECTED WITHDRAWN ACCEPTED
+  google.protobuf.Timestamp applied_from = 8;
+  google.protobuf.Timestamp applied_to = 9;
+  google.protobuf.Timestamp last_activity_from = 10;
+  google.protobuf.Timestamp last_activity_to = 11;
+  google.protobuf.Timestamp next_action_from = 12;
+  google.protobuf.Timestamp next_action_to = 13;
+  int32 upcoming_deadline_days = 14;
+  repeated string account_ids = 15;
+  optional bool action_required = 16;
+  string orchestrator_instance_id = 17;
+}
+message Sort { string field = 1; bool desc = 2; }
+
+message Application {
+  string id = 1;
+  string orchestrator_instance_id = 2;
+  string company = 3;
+  string role = 4;                     // "" when unknown
+  string status = 5;
+  int32 interview_round = 6;           // 0 = unknown / not applicable
+  string interview_type = 7;
+  string job_url = 8;
+  string external_job_id = 9;
+  google.protobuf.Timestamp application_date = 10;
+  google.protobuf.Timestamp last_activity_at = 11;
+  google.protobuf.Timestamp next_action_at = 12;
+  string next_action = 13;
+  string source_account_id = 14;
+  string source_account_email = 15;
+  int64 version = 16;                  // optimistic concurrency token, +1 on every change
+  bool action_required = 17;
+  string recruiter_name = 18;
+  string recruiter_email = 19;
+  google.protobuf.Timestamp created_at = 20;
+  google.protobuf.Timestamp updated_at = 21;
+}
+
+message ApplicationEvent {
+  string id = 1;
+  string event_type = 2;               // applied | status_changed | assessment_invited | interview_scheduled | interview_rescheduled | follow_up | note | correction | ...
+  string status_from = 3;
+  string status_to = 4;
+  string interview_type = 5;
+  int32 interview_round = 6;
+  google.protobuf.Timestamp occurred_at = 7;
+  string summary = 8;
+  google.protobuf.Timestamp scheduled_for = 9;   // when the interview/assessment takes place
+  google.protobuf.Timestamp deadline = 10;
+  Evidence source = 11;
+  double confidence = 12;              // 0..1; 1 for user actions
+  string actor = 13;                   // ai | user | system
+  bool status_applied = 14;            // false when a stale event was recorded but did not change the status
+}
+message Task {
+  string id = 1; string application_id = 2; string company = 3; string role = 4; string kind = 5; string title = 6;
+  google.protobuf.Timestamp due_at = 7; string due_kind = 8; string status = 9; // open | done | dismissed; due_kind explicit | suggested | none
+}
+message Contact { string id = 1; string name = 2; string email = 3; string role = 4; }
+message ApplicationDetail {
+  Application summary = 1;
+  string notes = 2;
+  repeated string manual_fields = 3;
+  repeated ApplicationEvent events = 4;     // chronological, newest first, bounded (see GetApplicationRequest.event_limit)
+  repeated Task tasks = 5;
+  repeated Contact contacts = 6;
+  repeated string thread_ids = 7;
+}
+
+message ListApplicationsRequest { string user_id = 1; Filter filter = 2; Sort sort = 3; int32 page = 4; int32 page_size = 5; }
+message ListApplicationsResponse { repeated Application rows = 1; int32 total = 2; int32 page = 3; int32 page_size = 4; }
+message GetApplicationRequest { string user_id = 1; string application_id = 2; int32 event_limit = 3; }
+
+// Manual correction. Optional fields: unset = unchanged. Corrected fields become "manual" and are never overwritten by
+// automated processing until released. expected_version is required; a mismatch returns ABORTED.
+message UpdateApplicationRequest {
+  string user_id = 1;
+  string application_id = 2;
+  int64 expected_version = 3;
+  optional string company = 4;
+  optional string role = 5;
+  optional string status = 6;
+  optional int32 interview_round = 7;
+  optional string interview_type = 8;
+  optional string job_url = 9;
+  optional string external_job_id = 10;
+  optional string notes = 11;
+  optional string next_action = 12;
+  optional string recruiter_name = 13;
+  optional string recruiter_email = 14;
+  google.protobuf.Timestamp application_date = 15;
+  google.protobuf.Timestamp next_action_at = 16;
+  bool clear_next_action_at = 17;
+  bool clear_application_date = 18;
+  repeated string release_manual = 19;
+}
+message DeleteApplicationRequest { string user_id = 1; string application_id = 2; }
+message DeleteApplicationResponse {}
+message ListEventsRequest { string user_id = 1; string application_id = 2; int32 limit = 3; int32 offset = 4; }
+message ListEventsResponse { repeated ApplicationEvent events = 1; }
+message ListTasksRequest { string user_id = 1; string application_id = 2; string status = 3; string orchestrator_instance_id = 4; int32 limit = 5; }
+message ListTasksResponse { repeated Task tasks = 1; }
+message UpdateTaskRequest {
+  string user_id = 1; string task_id = 2; optional string title = 3; google.protobuf.Timestamp due_at = 4;
+  bool clear_due = 5; optional string status = 6;
+}
+message UpdateTaskResponse {}
+message GetSummaryRequest { string user_id = 1; string orchestrator_instance_id = 2; }
+message Summary {
+  int32 total = 1;
+  map<string, int32> by_status = 2;
+  int32 action_required = 3;
+  int32 upcoming_assessments = 4;      // assessments/tasks due in the next 14 days
+  int32 upcoming_interviews = 5;
+  int32 open_reviews = 6;
+  int32 recently_updated = 7;          // last 7 days
+}
+message ReviewItem {
+  string id = 1; string kind = 2; string reason = 3; string status = 4; google.protobuf.Timestamp created_at = 5;
+  Evidence source = 6; string proposed_company = 7; string proposed_role = 8; string proposed_status = 9;
+  repeated Application candidates = 10; string orchestrator_instance_id = 11;
+}
+message ListReviewItemsRequest { string user_id = 1; string orchestrator_instance_id = 2; }
+message ListReviewItemsResponse { repeated ReviewItem items = 1; }
+// action: link (apply the proposal to application_id) | create (create a new application from the proposal) | dismiss
+message ResolveReviewRequest { string user_id = 1; string review_id = 2; string action = 3; string application_id = 4; }
+message ResolveReviewResponse {}
+message DeleteUserDataRequest { string user_id = 1; string account_id = 2; } // account_id empty = everything
+message DeleteUserDataResponse {}
+
+// ---------------- agent operations ----------------
+// Common fields: user_id + orchestrator_instance_id come from the authenticated execution context (server-side);
+// idempotency_key makes retries/duplicate emails safe (a replay returns the original result with replayed=true).
+
+message Candidate {
+  Application application = 1;
+  repeated string match_basis = 2;     // external_job_id | thread | company_role | company | role_only
+  double score = 3;                    // 0..1
+}
+// Indexed, bounded candidate retrieval (limit is capped by the service, default 5, max 10).
+message FindApplicationsRequest {
+  string user_id = 1;
+  string orchestrator_instance_id = 2;
+  string external_job_id = 3;
+  repeated string thread_ids = 4;
+  string company = 5;                  // matched on the normalized form
+  string role = 6;                     // matched on the normalized form
+  string job_url = 7;
+  int32 limit = 8;
+}
+message FindApplicationsResponse { repeated Candidate candidates = 1; }
+
+message CreateApplicationRequest {
+  string user_id = 1;
+  string orchestrator_instance_id = 2;
+  string idempotency_key = 3;
+  string company = 4;                  // required
+  string role = 5;                     // optional; never invented
+  string status = 6;                   // required
+  int32 interview_round = 7;
+  string interview_type = 8;
+  string job_url = 9;
+  string external_job_id = 10;
+  google.protobuf.Timestamp application_date = 11;
+  google.protobuf.Timestamp event_time = 12;      // when the source email was sent; orders status history
+  string source_account_id = 13;
+  string source_account_email = 14;
+  Evidence evidence = 15;
+  double confidence = 16;
+  string recruiter_name = 17;
+  string recruiter_email = 18;
+  string actor = 19;                   // ai | user
+}
+message UpdateApplicationStatusRequest {
+  string user_id = 1;
+  string application_id = 2;
+  string idempotency_key = 3;
+  optional int64 expected_version = 4; // unset = "apply if not stale by event time"; set = strict compare-and-set
+  string new_status = 5;
+  int32 interview_round = 6;
+  string interview_type = 7;
+  google.protobuf.Timestamp event_time = 8;
+  google.protobuf.Timestamp scheduled_for = 9;
+  google.protobuf.Timestamp deadline = 10;
+  string summary = 11;
+  Evidence evidence = 12;
+  double confidence = 13;
+  string actor = 14;
+}
+message RecordApplicationEventRequest {
+  string user_id = 1;
+  string application_id = 2;
+  string idempotency_key = 3;
+  string event_type = 4;
+  string summary = 5;
+  google.protobuf.Timestamp event_time = 6;
+  google.protobuf.Timestamp scheduled_for = 7;
+  google.protobuf.Timestamp deadline = 8;
+  string interview_type = 9;
+  int32 interview_round = 10;
+  Evidence evidence = 11;
+  double confidence = 12;
+  string actor = 13;
+  string recruiter_name = 14;          // optional contact seen in the email
+  string recruiter_email = 15;
+}
+message CreateApplicationTaskRequest {
+  string user_id = 1;
+  string application_id = 2;
+  string idempotency_key = 3;
+  string kind = 4;                     // assessment_deadline | interview | follow_up | respond | other
+  string title = 5;
+  google.protobuf.Timestamp due_at = 6;
+  string due_kind = 7;                 // explicit (stated in the email) | suggested | none
+  Evidence evidence = 8;
+}
+message RequestManualReviewRequest {
+  string user_id = 1;
+  string orchestrator_instance_id = 2;
+  string idempotency_key = 3;
+  string kind = 4;                     // ambiguous_match | low_confidence | conflicting_information
+  string reason = 5;
+  repeated string candidate_ids = 6;
+  Evidence evidence = 7;
+  string proposed_company = 8;
+  string proposed_role = 9;
+  string proposed_status = 10;
+}
+
+// outcome: applied | created | recorded (event stored, status unchanged because the email was stale or the field is manual)
+//          | noop | conflict (expected_version mismatch; `application` carries the current state) | review_created
+message MutationResult {
+  string outcome = 1;
+  Application application = 2;
+  string event_id = 3;
+  string task_id = 4;
+  string review_item_id = 5;
+  bool replayed = 6;
+  string message = 7;
+}
